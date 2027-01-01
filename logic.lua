@@ -130,10 +130,21 @@ function logic.buildMovePacket(qty, fromContainer, toContainer, fromSlot)
     }
 end
 
--- Only these two directions are ever allowed.
+-- Mog House storage bags an item may move between Inventory and.
+-- Ids from LandSandBoat data/enums/container.yaml:
+--   1 Mog Safe, 2 Storage, 4 Mog Locker, 5 Mog Satchel,
+--   6 Mog Sack, 7 Mog Case, 9 Mog Safe 2.
+logic.STORAGE_BAGS = {
+    [1] = true, [2] = true, [4] = true, [5] = true,
+    [6] = true, [7] = true, [9] = true,
+}
+
+-- Only Inventory -> one storage bag, or one storage bag -> Inventory.
+-- Never bag to bag, and never any other container (wardrobes, temporary
+-- items, recycle bin, ...).
 function logic.isAllowedMove(fromContainer, toContainer)
-    return (fromContainer == logic.INVENTORY and toContainer == logic.MOG_SATCHEL)
-        or (fromContainer == logic.MOG_SATCHEL and toContainer == logic.INVENTORY)
+    return (fromContainer == logic.INVENTORY and logic.STORAGE_BAGS[toContainer] == true)
+        or (toContainer == logic.INVENTORY and logic.STORAGE_BAGS[fromContainer] == true)
 end
 
 return logic

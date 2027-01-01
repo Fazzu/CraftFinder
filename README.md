@@ -11,8 +11,9 @@ Written by Neener, for Fazzu. It has **not been tested in the game yet**. Please
 - Open a recipe to see each ingredient and the crystal, with how many you have and how many it needs.
 - If a recipe needs a key item (for example a special recipe unlocked by a key item), it checks whether you have it. If you don't, the recipe is not counted as makeable.
 - Shows the crystals that craft uses, and how many of each are in your inventory. This is information only.
-- Lists the items in your inventory and in your Mog Satchel that matter for the chosen craft.
-- **Click to move:** click an item in the Inventory list to move it to your Mog Satchel. Click an item in the Mog Satchel list to move it back to your Inventory.
+- Lists the items that matter for the chosen craft in your inventory and in each Mog House storage bag you can use: Mog Satchel, Mog Sack, Mog Case, Mog Safe, Mog Safe 2, Storage and Mog Locker. A bag you can't use (capacity 0, such as a Mog Locker that reads 0 of 0) is not shown.
+- **Click to move:** click an item in any storage bag to move it to your Inventory. Click an item in the Inventory list to move it to the bag chosen in the **Send inventory items to:** drop-down next to the Inventory label. That drop-down lists only bags you can use and starts on Mog Satchel. Items never move straight from one bag to another bag.
+- Each bag name is blue, and the instruction after it is yellow.
 - A checkbox chooses whether a click moves the whole stack or just 1. Holding Shift while clicking does the opposite of the checkbox.
 - Only one move happens at a time. After a click, CraftFinder waits for the server to confirm the move before it allows another. If the server doesn't confirm within 5 seconds, it unlocks and shows an error. It never tries again by itself.
 - There is no "move all", no queue and no batch. Every move needs its own click.
@@ -22,10 +23,10 @@ Written by Neener, for Fazzu. It has **not been tested in the game yet**. Please
 
 These rules are also written at the top of `craftfinder.lua`.
 
-1. Your inventory, satchel, skill levels, key items and Mog House status are only **read** from the game on your own computer.
+1. Your inventory, storage bags, skill levels, key items and Mog House status are only **read** from the game on your own computer.
 2. Recipes come only from CraftFinder's own file, `recipes.lua`.
 3. CraftFinder does not use Trove and never sends Trove's recipe request or any other add-on's custom request.
-4. The **only** thing CraftFinder ever sends to the server is one normal item move, and only right after you click an item in its window. It is the same move the game makes when you move an item between bags yourself. It only moves items between Inventory and the Mog Satchel.
+4. The **only** thing CraftFinder ever sends to the server is one normal item move, and only right after you click an item in its window. It is the same move the game makes when you move an item between bags yourself. It only moves items between Inventory and one of your Mog House storage bags (Mog Satchel, Mog Sack, Mog Case, Mog Safe, Mog Safe 2, Storage or Mog Locker), never from one bag straight to another.
 5. Only one move waits at a time. Nothing is queued, batched or retried automatically.
 6. No timers send anything. CraftFinder never starts a synthesis and never takes anything from a moogle.
 7. Crystals are never moved by CraftFinder. Equipped items and items up for bazaar are not moved either.
@@ -42,6 +43,12 @@ CatsEye's add-on policy is here: https://catseyexi.com/addon-policy
 CraftFinder's click-to-move sends a normal item move, so CraftFinder is **Tier 1**. If the click-to-move feature were removed, it would only show information and would be **Tier 2**.
 
 **Before regular use, CraftFinder must be submitted for review at https://ffxiprivateservers.com/addons.** CatsEye staff announced on December 14, 2026 that add-on reviews go through that page.
+
+## Shopping list
+
+Open a recipe and click **Make Shopping List** below its ingredients. A small window, **CraftFinder - Shopping List**, shows the recipe and how much of each ingredient and the crystal you need for one synth. Every half second it checks your inventory and storage bags. A line turns green when you have enough, and it says **All gathered!** when every line is green. It counts Inventory plus every storage bag. Mog Safe, Safe 2, Storage and Locker are only readable in the Mog House, so outside it the list uses their last counts from there.
+
+This window stays open when you leave the Mog House or change zones. Making a new list replaces the old one. The list only shows information: it doesn't move or buy anything. It is forgotten when CraftFinder is unloaded or reloaded.
 
 ## Install and load
 
@@ -62,6 +69,9 @@ CraftFinder's click-to-move sends a normal item move, so CraftFinder is **Tier 1
 | `/craftfinder` | Same as `/cf`. |
 | `/cf close` | Closes the window. |
 | `/cf help` | Shows a short reminder in chat. |
+| `/cf debug` | Shows the Mog House checks in chat. |
+| `/shop` | Opens your last shopping list from anywhere, inside or outside the Mog House. If it is already open, closes it. |
+| `/shopping` | Same as `/shop`. |
 
 Commands are not case-sensitive, so `/CF` works too. `/cf` does not take over other commands that start with the same letters.
 
@@ -79,6 +89,7 @@ CraftFinder checks whether you are inside your Mog House by reading the game's z
 | `logic.lua` | Recipe matching and the item-move packet layout. |
 | `recipes.lua` | The recipe list. |
 | `README.md` | This file. |
+| `REVISIONS.md` | What changed in each version and what is planned. |
 | `tests\` | Test scripts that run outside the game. Ashita does not load them. |
 
 ## Recipe data credit
@@ -95,6 +106,7 @@ Desynthesis recipes and recipes that LandSandBoat leaves switched off are not in
 - **Item-move packet:** the move uses packet 0x029 with this layout: quantity, source bag, destination bag, source slot, destination slot 0x52 (next free slot). This matches LandSandBoat's server source and the XiPackets documentation, but it has not been tried on CatsEye.
 - **Mog House detection:** check that the window opens inside your Mog House, refuses to open outside, and closes by itself when you walk out. The Mog Garden is probably not counted as inside.
 - **Mog Satchel:** check that moving between Inventory and the Mog Satchel works from inside your Mog House on CatsEye, and that the satchel shows its items.
+- **Other storage bags (version 1.3):** check that each bag you can use shows up in the right order, that a bag you can't use is hidden, that clicking a bag item moves it to Inventory, and that clicking an inventory item sends it to the bag picked in "Send inventory items to:".
 - **Move confirmation:** check that after one click, the next click works once the first move shows up, and that a failed move unlocks after about 5 seconds.
 - **Skill levels and key items:** check that the tabs show the right skill levels, and that recipes needing a key item behave sensibly.
 - **Custom recipes:** recipes unique to CatsEye will not appear.

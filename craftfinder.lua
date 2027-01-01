@@ -4,15 +4,18 @@
   ============================================================================
   CatsEyeXI add-on policy: https://catseyexi.com/addon-policy
 
-  1. Inventory, satchel, skill levels, key items and the Mog House flag are
-     READ from the game's memory on this computer only.
+  1. Inventory, the Mog House storage bags, skill levels, key items and the
+     Mog House flag are READ from the game's memory on this computer only.
   2. Recipes come ONLY from this add-on's own local file, recipes.lua.
   3. No dependency on Trove. CraftFinder never sends Trove's custom recipe
      request, or any other add-on's custom packet.
   4. The ONLY outgoing packet this add-on can ever send is the normal
      item-move packet (0x029) for ONE item, and only right after the player
-     clicks that item in the CraftFinder window. It moves items only between
-     Inventory and the Mog Satchel, the same move the normal game menu makes.
+     clicks that item in the CraftFinder window. It moves one item from a Mog
+     House storage bag (Mog Satchel, Mog Sack, Mog Case, Mog Safe, Mog Safe 2,
+     Storage or Mog Locker) to Inventory, or from Inventory to one of those
+     bags. It never moves items from one bag straight to another bag. It is
+     the same move the normal game menu makes.
   5. Only one move can be waiting for the server at a time. No queues, no
      batches, no "move all", and nothing is ever retried automatically.
   6. No timers or automatic actions that send anything. No synthesis, no
@@ -21,7 +24,8 @@
      crystal, and never moves equipped or bazaar items.
   8. No internet or network access. No files are written.
   9. The window only works inside your Mog House. Leaving it closes the
-     window and drops any waiting move, without sending anything.
+     window and drops any waiting move, without sending anything. The separate
+     shopping list window is display-only and can stay open anywhere.
 
   Because of rule 4 (click-to-move), CraftFinder is a Tier 1 (Sanctioned)
   add-on: it must be reviewed and approved before regular use. Without the
@@ -31,7 +35,7 @@
 
 addon.name    = 'CraftFinder';
 addon.author  = 'Neener (for Fazzu)';
-addon.version = '1.0.0';
+addon.version = '1.3.0';
 addon.desc    = 'Mog House helper: shows what you can craft from your inventory, one craft at a time.';
 
 require('common');
@@ -66,7 +70,30 @@ local MOVE_TIMEOUT   = 5.0;   -- seconds to wait for the server to confirm a mov
 local INVENTORY      = 0;
 local MOG_SATCHEL    = 5;
 
+-- Mog House storage bags, in the order they are listed under Inventory.
+-- Container ids from LandSandBoat (data/enums/container.yaml).
+local BAGS = {
+    { id = 5, name = 'Mog Satchel', prefix = 'sat', short = 'satchel' },
+    { id = 6, name = 'Mog Sack',    prefix = 'bag6_', short = 'sack' },
+    { id = 7, name = 'Mog Case',    prefix = 'bag7_', short = 'case' },
+    { id = 1, name = 'Mog Safe',    prefix = 'bag1_', short = 'safe' },
+    { id = 9, name = 'Mog Safe 2',  prefix = 'bag9_', short = 'safe2' },
+    { id = 2, name = 'Storage',     prefix = 'bag2_', short = 'storage' },
+    { id = 4, name = 'Mog Locker',  prefix = 'bag4_', short = 'locker' },
+};
+
+-- Bags the game only loads inside the Mog House.
+local MOG_ONLY_BAGS = { [1] = true, [2] = true, [4] = true, [9] = true };
+
+local function bagName(id)
+    for _, b in ipairs(BAGS) do
+        if b.id == id then return b.name; end
+    end
+    return 'storage bag';
+end
+
 local state = {
+    mogBagCounts = {},     -- last counts seen in Mog House-only bags, for the shopping list
     open        = { false },  -- imgui wants a table for the close button
     job         = 1,
     fullStack   = { true },   -- true = move the whole stack, false = move 1
@@ -77,6 +104,9 @@ local state = {
     wasInMog    = false,
     cache       = nil,        -- last computed view
     cacheAt     = 0,
+    shopping    = nil,        -- the one shopping list (display only, works anywhere)
+    shopOpen    = { false },
+    sendTo      = MOG_SATCHEL, -- bag that inventory items are sent to when clicked
 };
 
 local function say(msg)
@@ -232,7 +262,6 @@ end
 local function rebuild()
     local job = state.job;
     local invList, invTotals = readContainer(INVENTORY);
-    local satList, satTotals, satMax = readContainer(MOG_SATCHEL);
     local equipped = equippedSlots();
     local relevant = relevantFor(job);
 
@@ -240,8 +269,8 @@ local function rebuild()
         job = job,
         skill = craftSkill(job),
         inv = {},
-        sat = {},
-        satAvailable = satMax > 0,
+        bags = {},        -- accessible storage bags, in BAGS order: { id, name, prefix, items }
+        bagById = {},
         crystals = {},
         recipes = {},
         partial = {},
@@ -256,20 +285,42 @@ local function rebuild()
             view.inv[#view.inv + 1] = it;
         end
     end
-    for _, it in ipairs(satList) do
-        if relevant[it.id] then
-            it.name = itemName(it.id);
-            it.bazaar = it.flags == 19;
-            it.crystal = logic.isCrystal(it.id);
-            view.sat[#view.sat + 1] = it;
-        end
-    end
     local byName = function (a, b) return a.name < b.name; end
     table.sort(view.inv, byName);
-    table.sort(view.sat, byName);
+
+    -- Each storage bag: skipped entirely when it is not accessible
+    -- (capacity 0, for example a Mog Locker that reads 0 of 0, or not loaded).
+    for _, b in ipairs(BAGS) do
+        local ok, list, totals, maxSlots = pcall(readContainer, b.id);
+        if ok and (tonumber(maxSlots) or 0) > 0 then
+            local bag = { id = b.id, name = b.name, prefix = b.prefix, items = {}, totals = totals };
+            for _, it in ipairs(list) do
+                if relevant[it.id] then
+                    it.name = itemName(it.id);
+                    it.bazaar = it.flags == 19;
+                    it.crystal = logic.isCrystal(it.id);
+                    bag.items[#bag.items + 1] = it;
+                end
+            end
+            table.sort(bag.items, byName);
+            view.bags[#view.bags + 1] = bag;
+            view.bagById[b.id] = bag;
+        end
+    end
+
+    -- Keep the "send to" choice on an accessible bag: Mog Satchel if possible,
+    -- otherwise the first accessible bag.
+    if view.bagById[state.sendTo] == nil then
+        if view.bagById[MOG_SATCHEL] ~= nil then
+            state.sendTo = MOG_SATCHEL;
+        elseif #view.bags > 0 then
+            state.sendTo = view.bags[1].id;
+        end
+    end
 
     local hasKey = hasKeyItemFn();
     local rows = recipes.byJob[job] or {};
+    -- "Can make now" counts Inventory only: a synth uses what is in inventory.
     view.recipes = logic.craftable(rows, invTotals, hasKey);
 
     -- Crystals used by this job, with how many are in inventory (read-only).
@@ -278,7 +329,7 @@ local function rebuild()
         local c = row[2];
         if not seen[c] then
             seen[c] = true;
-            view.crystals[#view.crystals + 1] = { id = c, name = itemName(c), have = invTotals[c] or 0, satchel = satTotals[c] or 0 };
+            view.crystals[#view.crystals + 1] = { id = c, name = itemName(c), have = invTotals[c] or 0 };
         end
     end
     table.sort(view.crystals, function (a, b) return a.id < b.id; end);
@@ -310,7 +361,7 @@ end
 
 ---------------------------------------------------------------------------
 -- Click-to-move: the ONLY place CraftFinder sends anything.
--- One move per click, one move waiting at a time, Inventory <-> Mog Satchel.
+-- One move per click, one move waiting at a time, Inventory <-> one storage bag.
 ---------------------------------------------------------------------------
 local function slotSnapshot(container, slot)
     local inv = AshitaCore:GetMemoryManager():GetInventory();
@@ -328,7 +379,12 @@ local function requestMove(item, fromContainer)
         setMessage('You can only move items inside your Mog House.', true);
         return;
     end
-    local toContainer = (fromContainer == INVENTORY) and MOG_SATCHEL or INVENTORY;
+    local toContainer;
+    if fromContainer == INVENTORY then
+        toContainer = state.sendTo;      -- the bag picked in "Send inventory items to:"
+    else
+        toContainer = INVENTORY;         -- anything clicked in a bag goes to Inventory
+    end
     if not logic.isAllowedMove(fromContainer, toContainer) then return; end
 
     -- Re-read the slot so we move exactly what is there now.
@@ -350,9 +406,14 @@ local function requestMove(item, fromContainer)
         setMessage('That item is up for bazaar and can\'t be moved.', true);
         return;
     end
-    local _, _, satMax = readContainer(MOG_SATCHEL);
-    if satMax <= 0 then
-        setMessage('Your Mog Satchel isn\'t available.', true);
+    -- Both bags in the move must be accessible right now (capacity above 0).
+    local bagInMove = (fromContainer == INVENTORY) and toContainer or fromContainer;
+    local okMax, bagMax = pcall(function ()
+        return AshitaCore:GetMemoryManager():GetInventory():GetContainerCountMax(bagInMove);
+    end);
+    if not okMax or (tonumber(bagMax) or 0) <= 0 then
+        setMessage('Your ' .. bagName(bagInMove) .. ' isn\'t available.', true);
+        state.cache = nil;
         return;
     end
 
@@ -388,7 +449,7 @@ local function checkPending()
     end
     if os.clock() - p.at > MOVE_TIMEOUT then
         state.pending = nil;
-        setMessage(string.format('The server didn\'t confirm moving %s within %d seconds. Nothing else was sent.', p.name, MOVE_TIMEOUT), true);
+        setMessage(string.format('The server didn\'t confirm moving %s within %d seconds. Nothing else was sent. (Your storage space may be full.)', p.name, MOVE_TIMEOUT), true);
         state.cache = nil;
     end
 end
@@ -425,6 +486,7 @@ local COL_OK    = { 0.45, 1.00, 0.45, 1.00 };
 local COL_DIM   = { 0.65, 0.65, 0.65, 1.00 };
 local COL_WARN  = { 1.00, 0.55, 0.35, 1.00 };
 local COL_HEAD  = { 1.00, 0.85, 0.40, 1.00 };
+local COL_BLUE  = { 0.45, 0.70, 1.00, 1.00 };   -- container labels
 
 local function drawRecipe(entry, index)
     local r = entry.recipe;
@@ -433,7 +495,7 @@ local function drawRecipe(entry, index)
     local label = string.format('%s###recipe%d_%d', r.name, state.job, index);
     local status;
     if entry.times < 1 then
-        status = string.format('Makes %d each - can\'t make yet', r.qty);
+        status = string.format('Makes %d each', r.qty);
     else
         status = string.format('Makes %d each - you can make it %d time%s', r.qty, entry.times, entry.times == 1 and '' or 's');
     end
@@ -444,7 +506,7 @@ local function drawRecipe(entry, index)
     if open then
         imgui.TextColored(COL_DIM, string.format('Skill level %d', r.level));
         for _, p in ipairs(entry.parts) do
-            local text = string.format('%s%s: have %d / need %d', p.crystal and 'Crystal - ' or '', itemName(p.id), p.have, p.need);
+            local text = string.format('%s%s: %d/%d', p.crystal and 'Crystal - ' or '', itemName(p.id), p.have, p.need);
             if p.have >= p.need then
                 imgui.TextColored(COL_OK, text);
             else
@@ -457,6 +519,15 @@ local function drawRecipe(entry, index)
             else
                 imgui.TextColored(COL_DIM, 'Needs key item: ' .. keyItemName(r.keyItem));
             end
+        end
+        if imgui.Button(string.format('Make Shopping List###shop%d_%d', state.job, index)) then
+            -- One list at a time: a new one replaces the old one.
+            local lines = {};
+            for _, p in ipairs(entry.parts) do
+                lines[#lines + 1] = { id = p.id, need = p.need };   -- amounts for one synth
+            end
+            state.shopping = { name = r.name, lines = lines, checkedAt = nil };
+            state.shopOpen[1] = true;
         end
         imgui.TreePop();
     end
@@ -482,6 +553,141 @@ end
 -- Word wrap: text wraps at the edge of the current window or panel.
 local function wrapOn()  if imgui.PushTextWrapPos then imgui.PushTextWrapPos(0.0); end end
 local function wrapOff() if imgui.PopTextWrapPos then imgui.PopTextWrapPos(); end end
+
+-- Shopping list: display only. Works anywhere, including outside the Mog House.
+local function drawShoppingList()
+    local list = state.shopping;
+    if list == nil or not state.shopOpen[1] then return; end
+
+    imgui.SetNextWindowSize({ 340, 260 }, ImGuiCond_FirstUseEver);
+    if not imgui.Begin('CraftFinder - Shopping List', state.shopOpen, ImGuiWindowFlags_None) then
+        imgui.End();
+        return;
+    end
+    wrapOn();
+
+    local now = os.clock();
+    if list.checkedAt == nil or now - list.checkedAt >= 0.5 then
+        -- Counts Inventory plus every storage bag. Satchel, Sack and Case can be
+        -- read anywhere. Mog Safe, Safe 2, Storage and Locker only read correctly
+        -- inside the Mog House, so outside it the last counts seen there are used.
+        local ok, totals = pcall(function ()
+            local sum, where = {}, {};
+            local function add(t, short)
+                for id, n in pairs(t or {}) do
+                    sum[id] = (sum[id] or 0) + n;
+                    if short and n > 0 then
+                        where[id] = where[id] or {};
+                        where[id][#where[id] + 1] = short;
+                    end
+                end
+            end
+            local _, t = readContainer(INVENTORY);
+            add(t);
+            list.invHave = t or {};
+            list.where = where;
+            local home = inMogHouse();
+            for _, b in ipairs(BAGS) do
+                if MOG_ONLY_BAGS[b.id] then
+                    if home then
+                        local okb, _, bt = pcall(readContainer, b.id);
+                        if okb then state.mogBagCounts[b.id] = bt; end
+                    end
+                    add(state.mogBagCounts[b.id], b.short);
+                else
+                    local okb, _, bt = pcall(readContainer, b.id);
+                    if okb then add(bt, b.short); end
+                end
+            end
+            return sum;
+        end);
+        list.have = (ok and totals) or {};
+        list.checkedAt = now;
+    end
+
+    local all = true;
+    for _, line in ipairs(list.lines) do
+        if (list.have[line.id] or 0) < line.need then all = false; end
+    end
+
+    imgui.TextColored(COL_HEAD, list.name);
+    imgui.TextColored(COL_DIM, 'Amounts for one synth. Counts only what you have.');
+    if all then
+        imgui.TextColored(COL_OK, 'All gathered!');
+    end
+    imgui.Separator();
+    for _, line in ipairs(list.lines) do
+        local have = list.have[line.id] or 0;
+        local text = string.format('%s: %d/%d', itemName(line.id), have, line.need);
+        -- Say where it is: (inv) when inventory alone has enough, otherwise
+        -- inventory (if any) plus each bag that holds some.
+        local bags = (list.where and list.where[line.id]) or {};
+        local inInv = (list.invHave and list.invHave[line.id]) or 0;
+        local spots = {};
+        if inInv > 0 then spots[1] = 'inv'; end
+        if inInv < line.need then
+            for _, b in ipairs(bags) do spots[#spots + 1] = b; end
+        end
+        if #spots > 0 then
+            text = text .. ' (' .. table.concat(spots, ', ') .. ')';
+        end
+        imgui.TextColored(have >= line.need and COL_OK or COL_WARN, text);
+    end
+
+    wrapOff();
+    imgui.End();
+end
+
+-- Width of the space left in the current panel (safe on any binding shape).
+local function availWidth()
+    local ok, a, b = pcall(imgui.GetContentRegionAvail);
+    if not ok then return 0; end
+    if type(a) == 'table' then return tonumber(a[1] or a.x) or 0; end
+    return tonumber(a) or 0;
+end
+
+local function textWidth(text)
+    local ok, a = pcall(imgui.CalcTextSize, text);
+    if not ok then return 0; end
+    if type(a) == 'table' then return tonumber(a[1] or a.x) or 0; end
+    return tonumber(a) or 0;
+end
+
+-- Move the cursor so an item of width w sits centered in the panel.
+local function centerNext(w)
+    local avail = availWidth();
+    if avail > w and imgui.SetCursorPosX and imgui.GetCursorPosX then
+        pcall(function () imgui.SetCursorPosX(imgui.GetCursorPosX() + (avail - w) / 2); end);
+    end
+end
+
+-- "Send inventory items to:" choice. A drop-down if this Ashita has one,
+-- otherwise one small radio button per accessible bag. Changes nothing on
+-- the server; it only picks where the next inventory click sends an item.
+local function drawSendToChoice(view)
+    if imgui.Combo ~= nil then
+        local names, current = {}, 0;
+        for i, bag in ipairs(view.bags) do
+            names[#names + 1] = bag.name;
+            if bag.id == state.sendTo then current = i - 1; end
+        end
+        local idx = { current };
+        local w = math.max(120, math.min(180, availWidth() * 0.6));
+        centerNext(w);
+        if imgui.SetNextItemWidth then pcall(imgui.SetNextItemWidth, w); end
+        if imgui.Combo('##cf_sendto', idx, table.concat(names, '\0') .. '\0\0') then
+            local bag = view.bags[(tonumber(idx[1]) or 0) + 1];
+            if bag then state.sendTo = bag.id; end
+        end
+        return;
+    end
+    for i, bag in ipairs(view.bags) do
+        if i > 1 then imgui.SameLine(); end
+        if imgui.RadioButton(bag.name .. '##cf_sendto' .. bag.id, state.sendTo == bag.id) then
+            state.sendTo = bag.id;
+        end
+    end
+end
 
 local function drawWindow()
     imgui.SetNextWindowSize({ 720, 520 }, ImGuiCond_FirstUseEver);
@@ -516,7 +722,11 @@ local function drawWindow()
     -- run past the window edge. Clicking the text toggles the box too.
     imgui.Checkbox('##cf_fullstack', state.fullStack);
     imgui.SameLine();
-    imgui.TextWrapped('Move full stack (hold Shift to do the opposite)');
+    if state.fullStack[1] then
+        imgui.TextWrapped('Move full stack (hold Shift to move just 1 item)');
+    else
+        imgui.TextWrapped('Move full stack (off: a click moves 1 item; hold Shift to move the whole stack)');
+    end
     if imgui.IsItemClicked and imgui.IsItemClicked() then state.fullStack[1] = not state.fullStack[1]; end
     local missingChanged = imgui.Checkbox('##cf_showmissing', state.showMissing);
     imgui.SameLine();
@@ -569,23 +779,41 @@ local function drawWindow()
 
     imgui.SameLine();
 
-    -- Right: inventory and satchel items for this job
+    -- Right: inventory, then each accessible storage bag, items for this job
     imgui.BeginChild('##cf_items', { 0, 0 }, true);
     wrapOn();
-    imgui.TextColored(COL_HEAD, 'Inventory - click an item to move it to the Mog Satchel');
+    local sendName = view.bagById[state.sendTo] and bagName(state.sendTo) or nil;
+    imgui.TextColored(COL_BLUE, 'Inventory');
+    imgui.SameLine(0, 0);
+    if sendName then
+        imgui.TextColored(COL_HEAD, ' - click an item to move it to ' .. sendName);
+    else
+        imgui.TextColored(COL_HEAD, ' - no storage bag is available to move items to');
+    end
+    if #view.bags > 0 then
+        -- Sits on its own lines, centered, so the drop-down never crowds the scroll bar.
+        imgui.Spacing();
+        local label = 'Send inventory items to:';
+        centerNext(textWidth(label));
+        imgui.TextColored(COL_HEAD, label);
+        drawSendToChoice(view);
+        imgui.Spacing();
+    end
     if #view.inv == 0 then imgui.TextColored(COL_DIM, 'No items for this craft in your inventory.'); end
     for _, it in ipairs(view.inv) do
         drawItemRow(it, INVENTORY, 'inv');
     end
-    imgui.Separator();
-    imgui.TextColored(COL_HEAD, 'Mog Satchel - click an item to move it to Inventory');
-    if not view.satAvailable then
-        imgui.TextColored(COL_DIM, 'Mog Satchel not available.');
-    elseif #view.sat == 0 then
-        imgui.TextColored(COL_DIM, 'No items for this craft in your Mog Satchel.');
-    end
-    for _, it in ipairs(view.sat) do
-        drawItemRow(it, MOG_SATCHEL, 'sat');
+    for _, bag in ipairs(view.bags) do
+        imgui.Separator();
+        imgui.TextColored(COL_BLUE, bag.name);
+        imgui.SameLine(0, 0);
+        imgui.TextColored(COL_HEAD, ' - click an item to move it to Inventory');
+        if #bag.items == 0 then
+            imgui.TextColored(COL_DIM, 'No items for this craft in your ' .. bag.name .. '.');
+        end
+        for _, it in ipairs(bag.items) do
+            drawItemRow(it, bag.id, bag.prefix);
+        end
     end
     wrapOff();
     imgui.EndChild();
@@ -614,6 +842,16 @@ ashita.events.register('command', 'craftfinder_command', function (e)
     local args = e.command:args();
     if #args == 0 then return; end
     local cmd = args[1]:lower();
+    if cmd == '/shop' or cmd == '/shopping' then
+        e.blocked = true;
+        if state.shopping == nil then
+            say('No shopping list yet. Open a recipe in CraftFinder and click Make Shopping List.');
+        else
+            state.shopOpen[1] = not state.shopOpen[1];
+            state.shopping.checkedAt = nil;   -- refresh counts when shown again
+        end
+        return;
+    end
     if cmd ~= '/cf' and cmd ~= '/craftfinder' then return; end
     e.blocked = true;
 
@@ -651,6 +889,9 @@ ashita.events.register('packet_in', 'craftfinder_packet_in', function (e)
 end);
 
 ashita.events.register('d3d_present', 'craftfinder_present', function ()
+    -- The shopping list is display-only and stays available outside the Mog House.
+    drawShoppingList();
+
     if not state.open[1] then return; end
 
     -- Mog House gating: close cleanly when leaving.
