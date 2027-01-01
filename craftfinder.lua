@@ -104,9 +104,9 @@ local function initZoneFlags()
     pZoneFlags = ashita.memory.read_uint32(ptr, 0x17);
 end
 
-local function inMogHouse()
+local function memFlagInMog()
     if pZoneFlags == 0 then initZoneFlags(); end
-    if pZoneFlags == 0 then return false; end
+    if pZoneFlags == 0 then return nil; end
     local ok, inside = pcall(function ()
         local zonePointer = ashita.memory.read_uint32(pZoneFlags);
         if zonePointer ~= 0 then
@@ -115,7 +115,31 @@ local function inMogHouse()
         end
         return false;
     end);
-    return ok and inside == true;
+    if not ok then return nil; end
+    return inside == true;
+end
+
+-- Mog House state from the zone-in packet (0x00A, byte 0x80 = 1 inside your
+-- Mog House). This is the same read-only check the zonename add-on and
+-- XIUI's satchel module use on this client. nil until the first zone-in
+-- after loading.
+local packetMog = nil;
+
+-- Mog Safe (1) and Storage (2) only open inside the Mog House. Used only
+-- as a fallback before any zone-in packet has been seen (for example when
+-- CraftFinder is loaded while you are already standing inside).
+local function mogBagsLoaded()
+    local ok, r = pcall(function ()
+        local inv = AshitaCore:GetMemoryManager():GetInventory();
+        return (inv:GetContainerCountMax(1) or 0) > 0 or (inv:GetContainerCountMax(2) or 0) > 0;
+    end);
+    return ok and r == true;
+end
+
+local function inMogHouse()
+    if packetMog ~= nil then return packetMog; end
+    if memFlagInMog() == true then return true; end
+    return mogBagsLoaded();
 end
 
 ---------------------------------------------------------------------------
@@ -404,11 +428,20 @@ local COL_HEAD  = { 1.00, 0.85, 0.40, 1.00 };
 
 local function drawRecipe(entry, index)
     local r = entry.recipe;
-    local label = string.format('%s  x%d   (makes %d)###recipe%d_%d', r.name, r.qty, entry.times, state.job, index);
+    -- The clickable header holds only the name (headers can't wrap); the
+    -- amount line is drawn under it as wrapped text so nothing is cut off.
+    local label = string.format('%s###recipe%d_%d', r.name, state.job, index);
+    local status;
     if entry.times < 1 then
-        label = string.format('%s  x%d   (can\'t make yet)###partial%d_%d', r.name, r.qty, state.job, index);
+        status = string.format('Makes %d each - can\'t make yet', r.qty);
+    else
+        status = string.format('Makes %d each - you can make it %d time%s', r.qty, entry.times, entry.times == 1 and '' or 's');
     end
-    if imgui.TreeNode(label) then
+    local open = imgui.TreeNode(label);
+    if imgui.Indent then imgui.Indent(); end
+    imgui.TextColored(entry.times < 1 and COL_WARN or COL_DIM, status);
+    if imgui.Unindent then imgui.Unindent(); end
+    if open then
         imgui.TextColored(COL_DIM, string.format('Skill level %d', r.level));
         for _, p in ipairs(entry.parts) do
             local text = string.format('%s%s: have %d / need %d', p.crystal and 'Crystal - ' or '', itemName(p.id), p.have, p.need);
@@ -446,6 +479,10 @@ local function drawItemRow(it, container, prefix)
     end
 end
 
+-- Word wrap: text wraps at the edge of the current window or panel.
+local function wrapOn()  if imgui.PushTextWrapPos then imgui.PushTextWrapPos(0.0); end end
+local function wrapOff() if imgui.PopTextWrapPos then imgui.PopTextWrapPos(); end end
+
 local function drawWindow()
     imgui.SetNextWindowSize({ 720, 520 }, ImGuiCond_FirstUseEver);
     if not imgui.Begin('CraftFinder', state.open, ImGuiWindowFlags_None) then
@@ -467,6 +504,7 @@ local function drawWindow()
         end
         imgui.EndTabBar();
     end
+    wrapOn();
 
     -- Refresh the view when something changed, or twice a second.
     if state.cache == nil or state.cache.job ~= state.job or os.clock() - state.cacheAt > 0.5 then
@@ -474,9 +512,20 @@ local function drawWindow()
     end
     local view = state.cache;
 
-    imgui.Checkbox('Move full stack (hold Shift to do the opposite)', state.fullStack);
+    -- Checkbox labels are drawn as wrapped text beside the box so they never
+    -- run past the window edge. Clicking the text toggles the box too.
+    imgui.Checkbox('##cf_fullstack', state.fullStack);
     imgui.SameLine();
-    if imgui.Checkbox('Also show recipes I can\'t make yet', state.showMissing) then
+    imgui.TextWrapped('Move full stack (hold Shift to do the opposite)');
+    if imgui.IsItemClicked and imgui.IsItemClicked() then state.fullStack[1] = not state.fullStack[1]; end
+    local missingChanged = imgui.Checkbox('##cf_showmissing', state.showMissing);
+    imgui.SameLine();
+    imgui.TextWrapped('Also show recipes I can\'t make yet');
+    if imgui.IsItemClicked and imgui.IsItemClicked() then
+        state.showMissing[1] = not state.showMissing[1];
+        missingChanged = true;
+    end
+    if missingChanged then
         state.cache = nil;
     end
 
@@ -500,6 +549,7 @@ local function drawWindow()
 
     -- Left: recipes
     imgui.BeginChild('##cf_recipes', { half, 0 }, true);
+    wrapOn();
     imgui.TextColored(COL_HEAD, string.format('Can make now (%d)', #view.recipes));
     if #view.recipes == 0 then
         imgui.TextColored(COL_DIM, 'Nothing for this craft from your current inventory.');
@@ -514,12 +564,14 @@ local function drawWindow()
             drawRecipe(entry, 100000 + i);
         end
     end
+    wrapOff();
     imgui.EndChild();
 
     imgui.SameLine();
 
     -- Right: inventory and satchel items for this job
     imgui.BeginChild('##cf_items', { 0, 0 }, true);
+    wrapOn();
     imgui.TextColored(COL_HEAD, 'Inventory - click an item to move it to the Mog Satchel');
     if #view.inv == 0 then imgui.TextColored(COL_DIM, 'No items for this craft in your inventory.'); end
     for _, it in ipairs(view.inv) do
@@ -535,8 +587,10 @@ local function drawWindow()
     for _, it in ipairs(view.sat) do
         drawItemRow(it, MOG_SATCHEL, 'sat');
     end
+    wrapOff();
     imgui.EndChild();
 
+    wrapOff();
     imgui.End();
 end
 
@@ -567,7 +621,10 @@ ashita.events.register('command', 'craftfinder_command', function (e)
     if sub == 'close' or sub == 'hide' then
         closeWindow(nil);
     elseif sub == 'help' then
-        say('/cf - open (or close) CraftFinder, Mog House only. /cf close - close it.');
+        say('/cf - open (or close) CraftFinder, Mog House only. /cf close - close it. /cf debug - show the Mog House checks.');
+    elseif sub == 'debug' then
+        say(string.format('Mog House checks: zone-in packet=%s, memory flag=%s, Mog Safe/Storage open=%s, result=%s',
+            tostring(packetMog), tostring(memFlagInMog()), tostring(mogBagsLoaded()), tostring(inMogHouse())));
     elseif state.open[1] then
         closeWindow(nil);
     else
@@ -578,7 +635,12 @@ end);
 -- Incoming packets are only watched, never changed or answered.
 -- 0x00A = zone in, 0x00B = logout/zone out: close cleanly.
 ashita.events.register('packet_in', 'craftfinder_packet_in', function (e)
-    if e.id == 0x00A or e.id == 0x00B then
+    if e.id == 0x00A then
+        local ok, flag = pcall(string.byte, e.data, 0x80 + 1);
+        if ok then packetMog = (flag == 1); end
+        if state.open[1] then closeWindow(nil); end
+        state.pending = nil;
+    elseif e.id == 0x00B then
         if state.open[1] then closeWindow(nil); end
         state.pending = nil;
     elseif e.id == 0x001D or e.id == 0x001E or e.id == 0x001F or e.id == 0x0020 then
